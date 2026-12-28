@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="uz">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Havoda chizish</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#10202b;color:#fff;touch-action:none;user-select:none;font:15px system-ui,sans-serif}
+video,canvas{position:fixed;inset:0;width:100%;height:100%}
+video{object-fit:cover;transform:scaleX(-1)}
+#bar{position:fixed;left:10px;right:10px;bottom:calc(16px + env(safe-area-inset-bottom));display:flex;gap:8px;flex-wrap:wrap;justify-content:center}
+button{font:inherit;padding:10px 16px;border:0;border-radius:8px;background:#ffd23f;color:#10202b;cursor:pointer}
+#info{position:fixed;top:calc(10px + env(safe-area-inset-top));left:10px;right:10px;text-align:center;text-shadow:0 1px 4px #000}
+</style>
+</head>
+<body>
+<video id="v" autoplay playsinline muted></video>
+<canvas id="gl"></canvas>
+<canvas id="ui"></canvas>
+<div id="info">Yuklanmoqda…</div>
+<div id="bar">
+  <button id="clear">O‘chirish</button>
+</div>
+<script>
+const say = t => document.getElementById('info').textContent = t;
+window.camera = (async () => {
+  const v = document.getElementById('v');
+  v.srcObject = await navigator.mediaDevices.getUserMedia({video: {facingMode: 'user', width: {ideal: 640}, height: {ideal: 480}}, audio: false});
+  await v.play();
+})();
+camera.catch(e => { window.failed = true; say(e.name === 'NotAllowedError'
+  ? 'Kamera bloklangan: manzil yonidagi belgi → Ruxsatlar → Kamera → Ruxsat, keyin yangilang'
+  : 'Kamera ochilmadi: ' + e.message); });
+setTimeout(() => { if (!window.ready && !window.failed) say(document.getElementById('info').textContent + ' (sekin, kuting yoki yangilang)'); }, 45000);
+</script>
+<script type="module">
+// bir manba ishlamasa, keyingisidan yuklaydi
+async function load(name, urls){
+  for (let i = 0; i < urls.length; i++){
+    say(name + ' yuklanmoqda… (' + (i+1) + '-manba)');
+    try {
+      const m = await Promise.race([import(urls[i]), new Promise((_, no) => setTimeout(() => no(), 25000))]);
+      return [m, urls[i]];
+    } catch (e) {}
+  }
+  window.failed = true;
+  say(name + ' yuklanmadi. Boshqa internet (Wi-Fi) bilan sahifani yangilang');
+  throw new Error(name);
+}
+async function getModel(){
+  const url = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+  const cache = window.caches ? await caches.open('qol-v1').catch(() => null) : null;
+  const saved = cache && await cache.match(url);
+  if (saved) return new Uint8Array(await saved.arrayBuffer());
+  const res = await fetch(url);
+  if (!res.ok) throw new Error('model ' + res.status);
+  const total = +res.headers.get('content-length') || 7819105, reader = res.body.getReader(), parts = [];
+  for (let got = 0;;){
+    const {done, value} = await reader.read();
+    if (done) break;
+    parts.push(value); got += value.length;
+    say('Qo‘l modeli: ' + Math.min(99, Math.round(got/total*100)) + '% (faqat birinchi marta)');
+  }
+  const blob = new Blob(parts);
+  if (cache) cache.put(url, new Response(blob)).catch(() => {});
+  return new Uint8Array(await blob.arrayBuffer());
+}
+const threeP = load('3D kutubxona', [
+  'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.min.js',
+  'https://unpkg.com/three@0.160.0/build/three.module.min.js',
+  'https://cdnjs.cloudflare.com/ajax/libs/three.js/0.160.0/three.module.min.js']);
+const visionP = load('Qo‘l kutubxonasi', [
+      'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs',
+      'https://unpkg.com/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs']);
+const modelP = getModel();
+modelP.catch(() => {}); visionP.catch(() => {});
+const [THREE] = await threeP;
+
+const $ = id => document.getElementById(id);
+const video = $('v'), ui = $('ui'), g = ui.getContext('2d');
+const renderer = new THREE.WebGLRenderer({canvas: $('gl'), alpha: true, antialias: true});
+const scene = new THREE.Scene();
+const cam = new THREE.OrthographicCamera(-1, 1, 1, -1, -3000, 3000);
+cam.position.z = 1000;
+scene.add(new THREE.AmbientLight(0xffffff, 1.2));
+const sun = new THREE.DirectionalLight(0xffffff, 2);
+sun.position.set(1, 1, 2);
+scene.add(sun);
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+// yaltirash uchun sun'iy studiya muhiti
+const studio = new THREE.Scene();
+studio.background = new THREE.Color(0x334455);
+[[0xffffff,0,6,0],[0x66ccff,-6,1,2],[0xff77aa,6,-1,2],[0xffffff,2,2,6]].forEach(([c,x,y,z]) => {
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(4, 4), new THREE.MeshBasicMaterial({color: new THREE.Color(c).multiplyScalar(3), side: THREE.DoubleSide}));
+  m.position.set(x, y, z); m.lookAt(0, 0, 0); studio.add(m);
+});
+scene.environment = new THREE.PMREMGenerator(renderer).fromScene(studio).texture;
+
+let W, H;
+function resize(){
+  W = innerWidth; H = innerHeight;
+  ui.width = W; ui.height = H;
+  renderer.setSize(W, H, false);
+  Object.assign(cam, {left: -W/2, right: W/2, top: H/2, bottom: -H/2});
+  cam.updateProjectionMatrix();
+}
+addEventListener('resize', resize); resize();
+
+const shapes = [];
+let selected = null;
+const world = p => new THREE.Vector3(p.x - W/2, H/2 - p.y, 0);
+const screen = v => ({x: v.x + W/2, y: H/2 - v.y});
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+
+// Chizilgan chiziqni soddalashtirish (burchaklarni topish uchun)
+function simplify(p, eps){
+  if (p.length < 3) return p;
+  const a = p[0], b = p[p.length-1], len = dist(a, b) || 1;
+  let max = 0, k = 0;
+  for (let i = 1; i < p.length-1; i++){
+    const d = Math.abs((b.x-a.x)*(a.y-p[i].y) - (a.x-p[i].x)*(b.y-a.y)) / len;
+    if (d > max){ max = d; k = i; }
+  }
+  return max > eps ? [...simplify(p.slice(0, k+1), eps).slice(0, -1), ...simplify(p.slice(k), eps)] : [a, b];
+}
+
+// qo‘l titrashini silliqlash
+const smooth = p => p.map((q, i) => i && i < p.length-1 ? {x: (p[i-1].x + 2*q.x + p[i+1].x)/4, y: (p[i-1].y + 2*q.y + p[i+1].y)/4} : q);
+const solid = (points, depth) => {
+  const bevel = Math.min(depth*.2, 10);
+  const geo = new THREE.ExtrudeGeometry(new THREE.Shape(points), {depth, bevelEnabled: true, bevelSize: bevel, bevelThickness: bevel, bevelSegments: 5});
+  geo.center(); return geo;
+};
+
+function makeShape(pts){
+  if (pts.length < 8) return;
+  pts = smooth(smooth(smooth(pts)));
+  const xs = pts.map(p => p.x), ys = pts.map(p => p.y);
+  const w = Math.max(...xs) - Math.min(...xs), h = Math.max(...ys) - Math.min(...ys);
+  const size = Math.max(w, h);
+  if (size < 50) return;
+  const mid = {x: Math.min(...xs) + w/2, y: Math.min(...ys) + h/2};
+  const local = p => new THREE.Vector2(p.x - mid.x, mid.y - p.y);
+  let geo, name;
+
+  if (dist(pts[0], pts[pts.length-1]) > size * .3){
+    name = 'Chiziq';
+    const curve = new THREE.CatmullRomCurve3(pts.map(p => new THREE.Vector3(p.x-mid.x, mid.y-p.y, 0)));
+    geo = new THREE.TubeGeometry(curve, 100, 9, 10);
+  } else {
+    let area = 0, per = 0, far = 0;
+    pts.forEach((p, i) => {
+      const q = pts[(i+1) % pts.length];
+      area += p.x*q.y - q.x*p.y;
+      per += dist(p, q);
+      if (dist(pts[0], p) > dist(pts[0], pts[far])) far = i;
+    });
+    const round = 4*Math.PI*Math.abs(area/2) / (per*per);
+    let c = [...simplify(pts.slice(0, far+1), size*.09).slice(0, -1),
+             ...simplify([...pts.slice(far), pts[0]], size*.09).slice(0, -1)];
+    c = c.filter((p, i) => {   // to‘g‘ri chiziq ustidagi ortiqcha nuqtalar
+      const a = c[(i-1+c.length) % c.length], b = c[(i+1) % c.length];
+      let t = Math.abs(Math.atan2(b.y-p.y, b.x-p.x) - Math.atan2(p.y-a.y, p.x-a.x));
+      return Math.min(t, 2*Math.PI - t) > .6;
+    });
+    if (round > .83){ name = 'Doira → shar'; geo = new THREE.SphereGeometry((w+h)/4, 64, 48); }
+    else if (c.length === 3){ name = 'Uchburchak → piramida'; geo = new THREE.ConeGeometry(size*.55, h, 4); }
+    else if (c.length === 4){ name = 'To‘rtburchak → kub'; geo = solid([[-1,-1],[1,-1],[1,1],[-1,1]].map(([x,y]) => new THREE.Vector2(x*w/2, y*h/2)), Math.min(w, h)); }
+    else {
+      name = 'Erkin shakl → 3D';
+      geo = solid(pts.map(local), size*.25);
+    }
+  }
+  const color = new THREE.Color().setHSL(Math.random(), .75, .55);
+  const mesh = new THREE.Mesh(geo, new THREE.MeshPhysicalMaterial({color, metalness: .55, roughness: .18, clearcoat: 1, side: THREE.DoubleSide}));
+  mesh.add(new THREE.LineSegments(new THREE.EdgesGeometry(geo, 30), new THREE.LineBasicMaterial({color: 0xffffff, transparent: true, opacity: .55})));
+  mesh.position.copy(world(mid));
+  mesh.rotation.set(.3, .4, 0);
+  mesh.userData = {r: Math.max(size/2, 50), name};
+  mesh.scale.setScalar(.2);
+  scene.add(mesh); shapes.push(mesh); selected = mesh;
+  $('info').textContent = name;
+}
+
+const hands = [0, 1].map(() => ({seen: false, pinch: false, mode: null, pts: [], trails: [[],[],[],[],[]]}));
+const release = h => {
+  if (h.mode === 'draw') makeShape(h.pts);
+  if (h.mode === 'grab' && Math.hypot(h.obj.position.x, h.obj.position.y) < 80) stand(h.obj);
+  h.mode = h.obj = null; h.pts = []; h.pinch = false;
+};
+function stand(m){ m.position.set(0, 0, 0); m.rotation.set(.3, .5, 0); }
+
+function pinchStart(h, p, other){
+  const hit = [...shapes].reverse().find(m => dist(screen(m.position), p) < m.userData.r);
+  if (hit){
+    // ikkinchi qo‘l shu shaklni ushlasa, shakl unga o‘tadi
+    if (other.obj === hit){ other.mode = null; other.obj = null; }
+    h.mode = 'grab'; h.obj = selected = hit;
+    const s = screen(hit.position);
+    h.off = {x: s.x - p.x, y: s.y - p.y};
+  } else if (other.mode === 'grab'){
+    h.mode = 'rotate'; h.obj = other.obj; h.last = p;
+  } else { h.mode = 'draw'; h.pts = [p]; }
+}
+
+function update(h, lm, other){
+  const s = Math.max(W/video.videoWidth, H/video.videoHeight);
+  h.lm = lm.map(l => ({x: W/2 + (.5 - l.x)*video.videoWidth*s, y: H/2 + (l.y - .5)*video.videoHeight*s}));
+  const q = h.lm, p = {x: (q[4].x+q[8].x)/2, y: (q[4].y+q[8].y)/2};
+  const ratio = dist(q[4], q[8]) / dist(q[0], q[9]);
+  h.p = h.seen && h.p ? {x: h.p.x*.4 + p.x*.6, y: h.p.y*.4 + p.y*.6} : p;
+  h.seen = true;
+  if (!h.pinch && ratio < .35){ h.pinch = true; pinchStart(h, h.p, other); }
+  else if (h.pinch && ratio > .55) release(h);
+
+  if (h.mode === 'draw' && dist(h.pts[h.pts.length-1], h.p) > 5) h.pts.push(h.p);
+  if (h.mode === 'grab') h.obj.position.copy(world({x: h.p.x + h.off.x, y: h.p.y + h.off.y}));
+  if (h.mode === 'rotate'){
+    h.obj.rotateOnWorldAxis(new THREE.Vector3(0,1,0), (h.p.x - h.last.x)*.012);
+    h.obj.rotateOnWorldAxis(new THREE.Vector3(1,0,0), (h.p.y - h.last.y)*.012);
+    h.last = h.p;
+  }
+  [4,8,12,16,20].forEach((tip, i) => { h.trails[i].push(q[tip]); if (h.trails[i].length > 18) h.trails[i].shift(); });
+}
+
+const bones = [[0,1,2,3,4],[0,5,6,7,8],[5,9,10,11,12],[9,13,14,15,16],[13,17,18,19,20],[0,17]];
+function line(p, color, width){
+  if (p.length < 2) return;
+  g.strokeStyle = color; g.lineWidth = width; g.lineCap = g.lineJoin = 'round';
+  g.beginPath(); p.forEach((a, i) => i ? g.lineTo(a.x, a.y) : g.moveTo(a.x, a.y)); g.stroke();
+}
+function draw(){
+  g.clearRect(0, 0, W, H);
+  g.setLineDash([6, 8]); g.strokeStyle = '#fff8'; g.lineWidth = 2;
+  g.beginPath(); g.arc(W/2, H/2, 80, 0, 7); g.stroke(); g.setLineDash([]);
+  for (const h of hands){
+    if (!h.seen) continue;
+    h.trails.forEach(t => line(t, '#ff5d8f99', 4));
+    [[2,4],[6,8],[10,12],[14,16],[18,20]].forEach(([a,b]) => {
+      const p = h.lm[a], q = h.lm[b];
+      line([q, {x: q.x + (q.x-p.x)*1.5, y: q.y + (q.y-p.y)*1.5}], '#b6ff3b', 6);
+    });
+    bones.forEach(b => line(b.map(i => h.lm[i]), '#35e0ff', 4));
+    g.fillStyle = '#fff';
+    h.lm.forEach(a => { g.beginPath(); g.arc(a.x, a.y, 4, 0, 7); g.fill(); });
+    g.fillStyle = h.pinch ? '#ffd23f' : '#fff';
+    g.beginPath(); g.arc(h.p.x, h.p.y, 10, 0, 7); g.fill();
+    g.font = '16px system-ui';
+    g.fillText({draw:'Chizyapti', grab:'Ushlab turibdi', rotate:'Aylantiryapti'}[h.mode] || 'Bo‘sh', h.lm[0].x - 40, h.lm[0].y + 28);
+    line(h.pts, '#ffd23f', 7);
+  }
+}
+
+$('clear').onclick = () => { shapes.splice(0).forEach(m => scene.remove(m)); selected = null; hands.forEach(h => { h.mode = h.obj = null; h.pts = []; }); };
+async function start(){
+  try {
+    await camera;
+    const [{HandLandmarker, FilesetResolver}, from] = await visionP;
+    const buffer = await modelP;
+    say('Ishga tushirilmoqda…');
+    const files = await FilesetResolver.forVisionTasks(from.replace('vision_bundle.mjs', 'wasm'));
+    const make = delegate => HandLandmarker.createFromOptions(files, {
+      baseOptions: {modelAssetBuffer: buffer.slice(), delegate},
+      runningMode: 'VIDEO', numHands: 2
+    });
+    const model = await make('GPU').catch(() => make('CPU'));
+    window.ready = true;
+    $('info').textContent = 'Bosh va ko‘rsatkich barmoqni birlashtirib chizing, qo‘yib yuboring';
+    let lastTime = -1;
+    (function loop(){
+      if (video.currentTime !== lastTime){
+        lastTime = video.currentTime;
+        const found = [...model.detectForVideo(video, performance.now()).landmarks];
+        // har bir qo‘lni oldingi joyiga qarab moslash
+        const used = new Set();
+        const rest = found.filter(lm => {
+          const at = {x: (1-lm[0].x)*W, y: lm[0].y*H};
+          const free = hands.map((h, i) => i).filter(i => !used.has(i) && hands[i].seen);
+          free.sort((a, b) => dist(hands[a].raw, at) - dist(hands[b].raw, at));
+          if (!free.length || dist(hands[free[0]].raw, at) > W*.3) return true;
+          const i = free[0]; used.add(i); hands[i].raw = at; update(hands[i], lm, hands[1-i]);
+          return false;
+        });
+        rest.forEach(lm => {
+          const i = [0,1].find(i => !used.has(i));
+          if (i === undefined) return;
+          if (hands[i].seen) release(hands[i]);
+          used.add(i); hands[i].seen = false; hands[i].raw = {x: (1-lm[0].x)*W, y: lm[0].y*H};
+          update(hands[i], lm, hands[1-i]);
+        });
+        hands.forEach((h, i) => { if (!used.has(i) && h.seen){ release(h); h.seen = false; h.trails.forEach(t => t.length = 0); } });
+        draw();
+      }
+      shapes.forEach(m => m.scale.setScalar(m.scale.x + (1 - m.scale.x)*.18));
+      renderer.render(scene, cam);
+      requestAnimationFrame(loop);
+    })();
+  } catch (e) {
+    if (!window.failed) $('info').textContent = 'Ishga tushmadi: ' + e.message + '. Kameraga ruxsat bering va internetni tekshiring.';
+  }
+}
+start();
+</script>
+</body>
+</html>
