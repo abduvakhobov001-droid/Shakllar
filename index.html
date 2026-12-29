@@ -1,0 +1,722 @@
+<!DOCTYPE html>
+<html lang="uz">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Havoda chizish</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#10202b;color:#fff;touch-action:none;user-select:none;font:15px system-ui,sans-serif}
+video,canvas{position:fixed;inset:0;width:100%;height:100%}
+video{object-fit:cover;transform:scaleX(-1)}
+#bar{position:fixed;left:10px;right:10px;bottom:calc(16px + env(safe-area-inset-bottom));display:flex;gap:8px;flex-wrap:wrap;justify-content:center}
+button{font:inherit;padding:10px 16px;border:0;border-radius:8px;background:#ffd23f;color:#10202b;cursor:pointer}
+#info{position:fixed;top:calc(10px + env(safe-area-inset-top));left:10px;right:10px;text-align:center;text-shadow:0 1px 4px #000}
+</style>
+</head>
+<body>
+
+<video id="v" autoplay playsinline muted></video>
+<div style="position:fixed;inset:0;background:#cdcdcd;mix-blend-mode:darken;pointer-events:none"></div>
+<canvas id="gl"></canvas>
+<canvas id="ui"></canvas>
+<div id="info">Yuklanmoqda…</div>
+<div id="bar">
+  <button id="clear">O‘chirish</button>
+  <button id="chess" aria-label="Shaxmat" style="background:#5b8aa6;font-size:22px;padding:4px 10px"><span style="color:#fff;display:inline-block;transform:scaleX(-1)">♞&#xFE0E;</span><span style="color:#000;display:inline-block">♞&#xFE0E;</span></button>
+</div>
+<script>
+const say = t => document.getElementById('info').textContent = t;
+window.camera = (async () => {
+  const v = document.getElementById('v');
+  v.srcObject = await navigator.mediaDevices.getUserMedia({video: {facingMode: 'user', width: {ideal: 320}, height: {ideal: 240}, frameRate: {ideal: 60}}, audio: false});
+  await v.play();
+  // ortiqcha yorug‘likni avtomatik kamaytirish
+  const track = v.srcObject.getVideoTracks()[0];
+  const ex = track.getCapabilities?.().exposureCompensation;
+  const c = Object.assign(document.createElement('canvas'), {width: 32, height: 24});
+  const x = c.getContext('2d', {willReadFrequently: true});
+  let dim = 1;
+  if (ex) track.applyConstraints({advanced: [{exposureCompensation: Math.max(ex.min, -.7)}]}).catch(() => {});
+  setInterval(() => {
+    x.drawImage(v, 0, 0, 32, 24);
+    const d = x.getImageData(0, 0, 32, 24).data;
+    let sum = 0;
+    for (let i = 0; i < d.length; i += 4) sum += .3*d[i] + .59*d[i+1] + .11*d[i+2];
+    const want = Math.min(1, Math.max(.6, 115 / (sum/768 || 1)));
+    dim += (want - dim)*.5;
+    v.style.filter = `brightness(${dim.toFixed(2)}) contrast(1.08)`;
+  }, 700);
+})();
+camera.catch(e => { window.failed = true; say(e.name === 'NotAllowedError'
+  ? 'Kamera bloklangan: manzil yonidagi belgi → Ruxsatlar → Kamera → Ruxsat, keyin yangilang'
+  : 'Kamera ochilmadi: ' + e.message); });
+setTimeout(() => { if (!window.ready && !window.failed) say(document.getElementById('info').textContent + ' (sekin, kuting yoki yangilang)'); }, 45000);
+</script>
+<script type="module">
+// bir manba ishlamasa, keyingisidan yuklaydi
+async function load(name, urls){
+  for (let i = 0; i < urls.length; i++){
+    say(name + ' yuklanmoqda… (' + (i+1) + '-manba)');
+    try {
+      const m = await Promise.race([import(urls[i]), new Promise((_, no) => setTimeout(() => no(), 25000))]);
+      return [m, urls[i]];
+    } catch (e) {}
+  }
+  window.failed = true;
+  say(name + ' yuklanmadi. Boshqa internet (Wi-Fi) bilan sahifani yangilang');
+  throw new Error(name);
+}
+async function getModel(){
+  const url = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+  const cache = window.caches ? await caches.open('qol-v1').catch(() => null) : null;
+  const saved = cache && await cache.match(url);
+  if (saved) return new Uint8Array(await saved.arrayBuffer());
+  const res = await fetch(url);
+  if (!res.ok) throw new Error('model ' + res.status);
+  const total = +res.headers.get('content-length') || 7819105, reader = res.body.getReader(), parts = [];
+  for (let got = 0;;){
+    const {done, value} = await reader.read();
+    if (done) break;
+    parts.push(value); got += value.length;
+    say('Qo‘l modeli: ' + Math.min(99, Math.round(got/total*100)) + '% (faqat birinchi marta)');
+  }
+  const blob = new Blob(parts);
+  if (cache) cache.put(url, new Response(blob)).catch(() => {});
+  return new Uint8Array(await blob.arrayBuffer());
+}
+const threeP = load('3D kutubxona', [
+  'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.min.js',
+  'https://unpkg.com/three@0.160.0/build/three.module.min.js',
+  'https://cdnjs.cloudflare.com/ajax/libs/three.js/0.160.0/three.module.min.js']);
+const visionP = load('Qo‘l kutubxonasi', [
+      'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs',
+      'https://unpkg.com/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs']);
+const modelP = getModel();
+modelP.catch(() => {}); visionP.catch(() => {});
+const [THREE] = await threeP;
+
+const $ = id => document.getElementById(id);
+const video = $('v'), ui = $('ui'), g = ui.getContext('2d');
+const renderer = new THREE.WebGLRenderer({canvas: $('gl'), alpha: true, antialias: false, powerPreference: 'high-performance'});
+const scene = new THREE.Scene();
+const cam = new THREE.OrthographicCamera(-1, 1, 1, -1, -3000, 3000);
+cam.position.z = 1000;
+scene.add(new THREE.AmbientLight(0xffffff, 1.2));
+const sun = new THREE.DirectionalLight(0xffffff, 2);
+sun.position.set(1, 1, 2);
+scene.add(sun);
+renderer.setPixelRatio(1);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+const time = {value: 0};
+const holo = () => new THREE.ShaderMaterial({
+  uniforms: {time}, transparent: true, depthWrite: false, side: THREE.DoubleSide,
+  vertexShader: `varying vec3 n; varying float y;
+    void main(){ n = normalize(normalMatrix*normal); vec4 w = modelMatrix*vec4(position,1.); y = w.y;
+      gl_Position = projectionMatrix*viewMatrix*w; }`,
+  fragmentShader: `uniform float time; varying vec3 n; varying float y;
+    void main(){ float rim = pow(1.-abs(normalize(n).z), 1.5);
+      float scan = .5+.5*sin(y*.45 - time*7.);
+      float a = .12 + rim*.6 + scan*.16 + .03*sin(time*31.);
+      gl_FragColor = vec4(mix(vec3(0.,.65,1.), vec3(.6,1.,1.), rim), a); }`
+});
+let W, H;
+function resize(){
+  W = innerWidth; H = innerHeight;
+  ui.width = W; ui.height = H;
+  renderer.setSize(W, H, false);
+  Object.assign(cam, {left: -W/2, right: W/2, top: H/2, bottom: -H/2});
+  cam.updateProjectionMatrix();
+}
+addEventListener('resize', resize); resize();
+
+const shapes = [];
+let selected = null;
+const world = p => new THREE.Vector3(p.x - W/2, H/2 - p.y, 0);
+const screen = v => ({x: v.x + W/2, y: H/2 - v.y});
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+
+// Chizilgan chiziqni soddalashtirish (burchaklarni topish uchun)
+function simplify(p, eps){
+  if (p.length < 3) return p;
+  const a = p[0], b = p[p.length-1], len = dist(a, b) || 1;
+  let max = 0, k = 0;
+  for (let i = 1; i < p.length-1; i++){
+    const d = Math.abs((b.x-a.x)*(a.y-p[i].y) - (a.x-p[i].x)*(b.y-a.y)) / len;
+    if (d > max){ max = d; k = i; }
+  }
+  return max > eps ? [...simplify(p.slice(0, k+1), eps).slice(0, -1), ...simplify(p.slice(k), eps)] : [a, b];
+}
+
+// qo‘l titrashini silliqlash
+const smooth = p => p.map((q, i) => i && i < p.length-1 ? {x: (p[i-1].x + 2*q.x + p[i+1].x)/4, y: (p[i-1].y + 2*q.y + p[i+1].y)/4} : q);
+const solid = (points, depth) => {
+  const bevel = Math.min(depth*.2, 10);
+  const geo = new THREE.ExtrudeGeometry(new THREE.Shape(points), {depth, bevelEnabled: true, bevelSize: bevel, bevelThickness: bevel, bevelSegments: 2});
+  geo.center(); return geo;
+};
+
+function makeShape(pts){
+  if (pts.length < 8) return;
+  pts = smooth(smooth(smooth(pts)));
+  const xs = pts.map(p => p.x), ys = pts.map(p => p.y);
+  const w = Math.max(...xs) - Math.min(...xs), h = Math.max(...ys) - Math.min(...ys);
+  const size = Math.max(w, h);
+  if (size < 50) return;
+  const mid = {x: Math.min(...xs) + w/2, y: Math.min(...ys) + h/2};
+  const local = p => new THREE.Vector2(p.x - mid.x, mid.y - p.y);
+  let geo, name;
+
+  if (dist(pts[0], pts[pts.length-1]) > size * .3){
+    name = 'Chiziq';
+    const curve = new THREE.CatmullRomCurve3(pts.map(p => new THREE.Vector3(p.x-mid.x, mid.y-p.y, 0)));
+    geo = new THREE.TubeGeometry(curve, 50, 3, 6);
+  } else {
+    let area = 0, per = 0, far = 0;
+    pts.forEach((p, i) => {
+      const q = pts[(i+1) % pts.length];
+      area += p.x*q.y - q.x*p.y;
+      per += dist(p, q);
+      if (dist(pts[0], p) > dist(pts[0], pts[far])) far = i;
+    });
+    const round = 4*Math.PI*Math.abs(area/2) / (per*per);
+    let c = [...simplify(pts.slice(0, far+1), size*.09).slice(0, -1),
+             ...simplify([...pts.slice(far), pts[0]], size*.09).slice(0, -1)];
+    c = c.filter((p, i) => {   // to‘g‘ri chiziq ustidagi ortiqcha nuqtalar
+      const a = c[(i-1+c.length) % c.length], b = c[(i+1) % c.length];
+      let t = Math.abs(Math.atan2(b.y-p.y, b.x-p.x) - Math.atan2(p.y-a.y, p.x-a.x));
+      return Math.min(t, 2*Math.PI - t) > .6;
+    });
+    if (round > .83){ name = 'Doira → shar'; geo = new THREE.SphereGeometry((w+h)/4, 32, 20); }
+    else if (c.length === 3){ name = 'Uchburchak → piramida'; geo = new THREE.ConeGeometry(size*.55, h, 4); }
+    else if (c.length === 4){ name = 'To‘rtburchak → kub'; geo = solid([[-1,-1],[1,-1],[1,1],[-1,1]].map(([x,y]) => new THREE.Vector2(x*w/2, y*h/2)), Math.min(w, h)); }
+    else {
+      name = 'Erkin shakl → 3D';
+      geo = solid(pts.map(local), size*.25);
+    }
+  }
+  const mesh = new THREE.Mesh(geo, holo());
+  mesh.add(new THREE.LineSegments(name.includes('shar') ? new THREE.WireframeGeometry(new THREE.SphereGeometry((w+h)/4, 16, 10)) : new THREE.EdgesGeometry(geo, name === 'Chiziq' ? 40 : 15),
+    new THREE.LineBasicMaterial({color: 0x00d9ff, transparent: true, opacity: .8})));
+  mesh.position.copy(world(mid));
+  mesh.rotation.set(.3, .4, 0);
+  mesh.userData = {r: Math.max(size/2, 50), name, s: 1};
+  mesh.scale.setScalar(.2);
+  scene.add(mesh); shapes.push(mesh); selected = mesh;
+  $('info').textContent = name;
+}
+
+const hands = [0, 1].map(() => ({seen: false, pinch: false, mode: null, pts: []}));
+const release = h => {
+  if (h.sel){ h.sel = null; paint(); }
+  if (h.mode === 'draw') makeShape(h.pts);
+  h.mode = h.obj = null; h.pts = [];
+};
+
+function update(h, lm, other){
+  const s = Math.max(W/video.videoWidth, H/video.videoHeight);
+  h.lm = lm.map(l => ({x: W/2 + (.5 - l.x)*video.videoWidth*s, y: H/2 + (l.y - .5)*video.videoHeight*s}));
+  const q = h.lm, palm = dist(q[0], q[9]) || 1;
+  const p = {x: (q[4].x+q[8].x)/2, y: (q[4].y+q[8].y)/2};
+  h.p = h.seen && h.p ? {x: h.p.x*.2 + p.x*.8, y: h.p.y*.2 + p.y*.8} : p;
+  h.seen = true;
+  const ratio = dist(q[4], q[8]) / palm, was = h.pinch;
+  h.pinch = ratio < (was ? .55 : .35);
+  const start = h.pinch && !was;
+  const open = [12,16,20].reduce((a, i) => a + dist(q[0], q[i]), 0) / 3 / palm;
+
+  if (chess) return chessHand(h, start);
+
+  if (start){
+    const hit = [...shapes].reverse().find(m => dist(screen(m.position), h.p) < m.userData.r * m.userData.s);
+    if (h.mode === 'grab'){ if (open > 1.5) release(h); }   // 👌 — qo‘yib yuborish
+    else if (hit){
+      if (other.obj === hit){ other.mode = other.obj = null; }
+      h.mode = 'grab'; h.obj = selected = hit;
+    } else if (other.mode !== 'grab'){ h.mode = 'draw'; h.pts = [h.p]; }
+  } else if (!h.pinch && h.mode === 'draw') release(h);
+
+  // ikkinchi qo‘l aylantiradi
+  if (other.mode === 'grab' && h.mode !== 'grab'){
+    if (h.mode !== 'rotate'){ h.mode = 'rotate'; h.last = q[9]; }
+    h.obj = other.obj;
+    h.obj.rotateOnWorldAxis(new THREE.Vector3(0,1,0), (q[9].x - h.last.x)*.018);
+    h.obj.rotateOnWorldAxis(new THREE.Vector3(1,0,0), (q[9].y - h.last.y)*.018);
+    h.last = q[9];
+  } else if (h.mode === 'rotate') h.mode = h.obj = null;
+
+  if (h.mode === 'draw' && dist(h.pts[h.pts.length-1], h.p) > 5) h.pts.push(h.p);
+  if (h.mode === 'grab'){
+    const d = h.obj.userData;
+    // musht = kichik, ochiq kaft = katta
+    d.s += (Math.min(W*.4/d.r, .35 + Math.min(1, Math.max(0, open - .9))*1.45) - d.s)*.25;
+    const half = d.r*d.s, top = Math.min(...q.map(a => a.y));
+    const at = {x: q[9].x, y: Math.max(half + 30, top - half - 10)};
+    h.obj.position.lerp(world(at), .85);
+  }
+}
+
+const bones = [[0,1,2,3,4],[0,5,6,7,8],[5,9,10,11,12],[9,13,14,15,16],[13,17,18,19,20],[0,17]];
+function line(p, color, width){
+  if (p.length < 2) return;
+  g.strokeStyle = color; g.lineWidth = width; g.lineCap = g.lineJoin = 'round';
+  g.beginPath(); p.forEach((a, i) => i ? g.lineTo(a.x, a.y) : g.moveTo(a.x, a.y)); g.stroke();
+}
+function draw(){
+  g.clearRect(0, 0, W, H);
+  for (const h of hands){
+    if (!h.seen){ h.view = null; continue; }
+    h.view = h.lm.map((a, i) => h.view ? {x: h.view[i].x + (a.x - h.view[i].x)*.5, y: h.view[i].y + (a.y - h.view[i].y)*.5} : a);
+    bones.forEach(b => line(b.map(i => h.view[i]), '#35e0ff', 4));
+    g.fillStyle = '#fff';
+    h.view.forEach(a => { g.beginPath(); g.arc(a.x, a.y, 4, 0, 7); g.fill(); });
+    g.font = '16px system-ui';
+    g.fillText({draw:'Chizyapti', grab:'Ushlab turibdi', rotate:'Aylantiryapti'}[h.mode] || 'Bo‘sh', h.view[0].x - 40, h.view[0].y + 28);
+    line(h.pts, '#ffd23f', 7);
+  }
+}
+
+$('clear').onclick = () => { shapes.splice(0).forEach(m => scene.remove(m)); selected = null; hands.forEach(h => { h.mode = h.obj = null; h.pts = []; }); };
+// ===== SHAXMAT =====
+let chess = null;
+const GLYPH = {p:'♟', n:'♞', b:'♝', r:'♜', q:'♛', k:'♚'}, VALUE = {p:100, n:320, b:330, r:500, q:900, k:0};
+function sprite(text, size, fill, glow){
+  const c = document.createElement('canvas'); c.width = c.height = 128;
+  const x = c.getContext('2d');
+  x.font = '104px serif'; x.textAlign = 'center'; x.textBaseline = 'middle';
+  x.shadowColor = glow; x.shadowBlur = 14; x.lineWidth = 8; x.strokeStyle = glow;
+  x.strokeText(text, 64, 68); x.fillStyle = fill; x.fillText(text, 64, 68);
+  const s = new THREE.Sprite(new THREE.SpriteMaterial({map: new THREE.CanvasTexture(c), transparent: true, depthTest: false}));
+  s.scale.setScalar(size); return s;
+}
+const spot = sq => {
+  const f = sq.charCodeAt(0) - 97, r = +sq[1] - 1, me = chess.me === 'w';
+  return new THREE.Vector3(((me ? f : 7-f) - 3.5)*chess.cell, ((me ? r : 7-r) - 3.5)*chess.cell, chess.cell*.3);
+};
+function sync(move){
+  Object.values(chess.pieces).forEach(p => chess.group.remove(p));
+  chess.pieces = {};
+  chess.game.board().flat().filter(Boolean).forEach(({square, type, color}) => {
+    const s = sprite(GLYPH[type] + '\uFE0E', chess.cell*1.1, color === 'w' ? '#fff' : '#06121c', color === 'w' ? '#00b7ff' : '#ff4fd8');
+    s.userData.to = spot(square);
+    s.position.copy(move && move.to === square ? spot(move.from) : s.userData.to);
+    chess.pieces[square] = s; chess.group.add(s);
+  });
+}
+function paint(moves = []){
+  for (const [sq, m] of Object.entries(chess.tiles)){
+    const hint = moves.some(v => v.to === sq), dark = (sq.charCodeAt(0) + +sq[1]) % 2 === 0;
+    m.material.color.set(hint ? 0x6dff8a : dark ? 0x0077bb : 0xbdefff);
+    m.material.opacity = hint ? .8 : .55;
+  }
+}
+async function startChess(){
+  const [{Chess}] = await load('Shaxmat', [
+    'https://cdn.jsdelivr.net/npm/chess.js@1.0.0/dist/esm/chess.js',
+    'https://unpkg.com/chess.js@1.0.0/dist/esm/chess.js']);
+  const cell = Math.min(W*.9, H*.65)/8.8;
+  chess = {game: new Chess(), me: Math.random() < .5 ? 'w' : 'b', cell, group: new THREE.Group(), tiles: {}, pieces: {}, tilt: 0};
+  for (const f of 'abcdefgh') for (let r = 1; r <= 8; r++){
+    const m = new THREE.Mesh(new THREE.PlaneGeometry(cell*.96, cell*.96), new THREE.MeshBasicMaterial({transparent: true, depthWrite: false}));
+    m.position.copy(spot(f+r)).setZ(0); m.renderOrder = -1; chess.tiles[f+r] = m; chess.group.add(m);
+  }
+  for (let i = 0; i < 8; i++) for (const side of [-1, 1]){
+    const file = 'abcdefgh'[i], a = sprite(file, cell*.5, '#fff', '#000'), b = sprite(String(i+1), cell*.5, '#fff', '#000');
+    a.position.set(spot(file+'1').x, side*cell*4.3, 0); b.position.set(side*cell*4.3, spot('a'+(i+1)).y, 0);
+    chess.group.add(a, b);
+  }
+  scene.add(chess.group); shapes.forEach(m => m.visible = false);
+  hands.forEach(h => { h.mode = h.obj = h.sel = null; h.pts = []; });
+  paint(); sync(); turn();
+}
+function stopChess(){
+  scene.remove(chess.group); chess = null;
+  hands.forEach(h => h.sel = null); shapes.forEach(m => m.visible = true);
+  say('Barmoqlarni birlashtirib chizing');
+}
+function turn(){
+  const g = chess.game, mine = g.turn() === chess.me;
+  if (g.isGameOver()){
+    chess.tilt = 0;
+    return say(g.isCheckmate() ? (mine ? 'Mot! Bot yutdi' : 'Mot! Siz yutdingiz 🎉') : 'Durang');
+  }
+  chess.tilt = 0;   // doim tepadan ko‘rinadi
+  say((g.inCheck() ? 'Shoh! ' : '') + (mine ? 'Yuring — siz ' + (chess.me === 'w' ? 'oqsiz' : 'qorasiz') : 'Bot o‘ylayapti…'));
+  if (mine) return;
+  const now = chess;
+  setTimeout(async () => {
+    if (chess !== now) return;
+    const best = await botMove(new g.constructor(g.fen()));
+    if (chess !== now) return;
+    sync(g.move(best));
+    setTimeout(() => chess === now && turn(), 1600);
+  }, 1500);
+}
+// bot: 2 yurish oldinni hisoblaydi
+function score(g){
+  let s = 0;
+  g.board().forEach((row, y) => row.forEach((p, x) => {
+    if (p) s += (p.color === g.turn() ? 1 : -1)*(VALUE[p.type] + (p.type === 'k' ? 0 : 14 - 2*(Math.abs(x-3.5) + Math.abs(y-3.5))));
+  }));
+  return s;
+}
+function search(g, depth, alpha, beta){
+  if (!depth) return captures(g, alpha, beta, 2);
+  const moves = g.moves();
+  if (!moves.length) return g.inCheck() ? -1e5 - depth : 0;
+  moves.sort((a, b) => b.includes('x') - a.includes('x'));
+  for (const m of moves){
+    g.move(m); const v = -search(g, depth-1, -beta, -alpha); g.undo();
+    if (v > alpha) alpha = v;
+    if (alpha >= beta) break;
+  }
+  return alpha;
+}
+// olishlar zanjirini oxirigacha hisoblaydi
+function captures(g, alpha, beta, depth){
+  const stand = score(g);
+  if (!depth || stand >= beta) return stand;
+  alpha = Math.max(alpha, stand);
+  for (const m of g.moves()){
+    if (!m.includes('x')) continue;
+    g.move(m); const v = -captures(g, -beta, -alpha, depth-1); g.undo();
+    if (v > alpha) alpha = v;
+    if (alpha >= beta) break;
+  }
+  return alpha;
+}
+async function botMove(g){
+  let best, top = -Infinity;
+  for (const m of g.moves().sort((a, b) => b.includes('x') - a.includes('x'))){
+    await new Promise(done => setTimeout(done));  // kamera qotmasin
+    g.move(m);
+    const v = (g.isCheckmate() ? 1e6 : -search(g, 1, -Infinity, -top + 10)) + Math.random()*6;
+    g.undo();
+    if (v > top){ top = v; best = m; }
+  }
+  return best;
+}
+// qo‘l bilan donani ushlab yurish
+function chessHand(h, start){
+  const g = chess.game;
+  const at = Object.keys(chess.tiles).map(sq => [sq, dist(screen(chess.group.localToWorld(spot(sq))), h.p)])
+    .sort((a, b) => a[1] - b[1])[0];
+  const near = at[1] < chess.cell*.8 ? at[0] : null;
+  if (start && g.turn() === chess.me && !g.isGameOver() && near && g.get(near)?.color === chess.me && !hands.some(o => o.sel)){
+    h.sel = near; h.mode = 'piece'; paint(g.moves({square: near, verbose: true}));
+  }
+  if (!h.sel) return;
+  const piece = chess.pieces[h.sel];
+  if (h.pinch) piece.position.copy(chess.group.worldToLocal(world(h.p))).setZ(chess.cell);
+  else {
+    const from = h.sel; h.sel = h.mode = null; paint();
+    if (g.moves({square: from, verbose: true}).some(m => m.to === near)){
+      const move = g.move({from, to: near, promotion: 'q'}); sync(move); turn();
+    }
+  }
+}
+function chessFrame(){
+  if (!chess) return;
+  chess.group.rotation.x += (chess.tilt - chess.group.rotation.x)*.35;
+  chess.group.rotation.z += ((chess.tilt ? Math.PI/2 : 0) - chess.group.rotation.z)*.35;
+  for (const [sq, p] of Object.entries(chess.pieces))
+    if (!hands.some(h => h.sel === sq)) p.position.lerp(p.userData.to, .12);
+}
+$('chess').onclick = async () => {
+  if (!window.ready || $('chess').disabled) return;
+  $('chess').disabled = true;
+  if (chess) stopChess(); else await startChess().catch(e => say('Shaxmat ochilmadi: ' + e.message));
+  $('chess').disabled = false;
+};
+
+// ===== AI DO‘ST (menyu uning miyasida) =====
+const MIYA_URL = ''; // erkin suhbat serveri (Cloudflare Worker): {savol} oladi, {javob} qaytaradi
+$('bar').style.display = 'none';
+const pc = document.body.appendChild(document.createElement('canvas'));
+pc.style.pointerEvents = 'none';
+const px = pc.getContext('2d');
+const bubble = document.body.appendChild(document.createElement('div'));
+bubble.style.cssText = 'position:fixed;max-width:190px;font-size:13px;padding:8px 12px;border-radius:14px;background:#032b4acc;border:1px solid #35e0ff;box-shadow:0 0 14px #00b7ff88;transform:translate(-50%,-100%);display:none;pointer-events:none;text-align:center';
+const pet = {x: innerWidth/2, y: 160, tx: innerWidth/2, ty: 160, next: 0, mood: 'oddiy', until: 0, talk: false, eat: null, hush: 0, think: performance.now() + 20000};
+let heard = 0, quiet = false, asleep = false, color = 205, sat = 100;
+const NAME = /\bji ?son\b/g, history = [];
+const COLORS = [[/\bqizil/, 0], [/toq ?sariq|sabzi ?rang|olov ?rang/, 28], [/\bsariq|tilla/, 50], [/\byashil/, 130], [/havo ?rang|moviy/, 190], [/\bkok/, 215], [/binafsha|siyoh/, 275], [/pushti/, 320], [/\boq\b|\boqqa\b/, 210, 0]];
+const pick = a => a[Math.random()*a.length|0];
+const mood = m => { pet.mood = m; pet.until = performance.now() + 6000; };
+let rec, listening = false, awake = false;
+function speak(text){
+  if (performance.now() > heard) return;   // o‘zicha gapirmaydi
+  
+  pet.hush = performance.now() + 2500 + text.length*70;
+  if (!awake || !window.speechSynthesis) return;
+  speechSynthesis.cancel();
+  const voices = speechSynthesis.getVoices();
+  const voice = voices.find(v => v.lang.startsWith('uz')) || voices.find(v => v.lang.startsWith('tr'));
+  let t = text;
+  t = t.replace(/Ji son/g, 'Ji, son');
+  if (voice?.lang.startsWith('tr')) t = t.replace(/o[‘'ʻ]/gi, 'o').replace(/g[‘'ʻ]/gi, 'ğ').replace(/sh/gi, 'ş').replace(/ch/gi, 'ç').replace(/x/gi, 'h').replace(/j/gi, 'c').replace(/q/gi, 'k');
+  const u = new SpeechSynthesisUtterance(t);
+  if (voice) u.voice = voice;
+  u.lang = voice?.lang || 'uz-UZ'; u.pitch = pet.mood === 'jahl' ? .7 : 1.35; u.rate = 1.1;
+  u.onend = u.onerror = () => { pet.talk = false; listen(); };
+  pet.talk = true; if (listening) rec.abort();   // o‘z ovozini eshitmasin
+  speechSynthesis.speak(u);
+}
+setInterval(() => {
+  if (pet.talk && (performance.now() > pet.hush + 4000 || (performance.now() > pet.hush - 1500 && !speechSynthesis.speaking))) pet.talk = false;
+  listen();
+}, 1000);
+function listen(){ if (rec && !listening && !pet.talk) try { rec.start(); listening = true; } catch (e) {} }
+
+const KINDS = [['shar', /shar|doira|koptok|yumaloq/], ['kub', /kub|kvadrat|quti|tortburchak/], ['piramida', /piramida|uchburchak|konus/], ['yulduz', /yulduz/], ['yurak', /yurak/], ['Chiziq', /chiziq/]];
+const kindOf = t => KINDS.find(k => k[1].test(t))?.[0];
+const find = kind => [...shapes].reverse().find(m => !kind || (m.userData.kind || m.userData.name).toLowerCase().includes(kind.toLowerCase()));
+function build(kind){
+  const cx = W*(.3 + Math.random()*.4), cy = H*(.4 + Math.random()*.2), r = Math.min(W, H)*.16;
+  const ring = (n, rad) => Array.from({length: n}, (_, i) => { const a = i/n*2*Math.PI - Math.PI/2; return {x: cx + Math.cos(a)*rad(i), y: cy + Math.sin(a)*rad(i)}; });
+  let v;
+  if (kind === 'shar') v = ring(60, () => r);
+  else if (kind === 'kub') v = [[-1,-1],[1,-1],[1,1],[-1,1]].map(([x,y]) => ({x: cx+x*r, y: cy+y*r}));
+  else if (kind === 'piramida') v = ring(3, () => r*1.2);
+  else if (kind === 'yulduz') v = ring(10, i => i % 2 ? r*.5 : r*1.2);
+  else v = Array.from({length: 40}, (_, i) => { const a = i/40*2*Math.PI; return {x: cx + 16*Math.sin(a)**3*r/16, y: cy - (13*Math.cos(a) - 5*Math.cos(2*a) - 2*Math.cos(3*a) - Math.cos(4*a))*r/16}; });
+  const pts = v.flatMap((a, i) => { const b = v[(i+1) % v.length]; return Array.from({length: 12}, (_, j) => ({x: a.x + (b.x-a.x)*j/12, y: a.y + (b.y-a.y)*j/12})); });
+  pts.push(pts[0]);
+  const before = shapes.length;
+  makeShape(pts);
+  if (shapes.length === before) return false;
+  selected.userData.kind = kind;
+  Object.assign(pet, {tx: cx, ty: cy - r - 60, next: performance.now() + 3000});
+  return true;
+}
+function remove(m){ scene.remove(m); shapes.splice(shapes.indexOf(m), 1); hands.forEach(h => { if (h.obj === m) h.mode = h.obj = null; }); }
+
+const CYR = {а:'a',б:'b',в:'v',г:'g',д:'d',е:'e',ё:'yo',ж:'j',з:'z',и:'i',й:'y',к:'k',л:'l',м:'m',н:'n',о:'o',п:'p',р:'r',с:'s',т:'t',у:'u',ф:'f',х:'x',ц:'s',ч:'ch',ш:'sh',ъ:'',ь:'',э:'e',ю:'yu',я:'ya',ў:'o',қ:'q',ғ:'g',ҳ:'h'};
+async function hear(raw){
+  heard = performance.now() + 15000;
+  raw = raw.toLowerCase().replace(/[а-яёўқғҳ]/g, c => CYR[c] ?? c);
+  let t = raw.toLowerCase().replace(/[‘’ʻʼ'`]/g, '');
+  const called = t.search(NAME) >= 0;
+  t = t.replace(NAME, '').trim();
+  const kind = kindOf(t);
+  if (called && !t){ asleep = false; mood('xursand'); return speak('Labbay! Eshitaman.'); }
+  mood(pet.mood === 'jahl' && !/kechir|yaxshi/.test(t) ? 'jahl' : 'oddiy');
+  const obey = (text, m) => { if (m) mood(m); speak(text); };
+  const paintMe = COLORS.find(c => c[0].test(t));
+  if (paintMe && /rang|ozgar|bol|qil|tus/.test(t) && !/yasa|chiz/.test(t)){
+    color = paintMe[1]; sat = paintMe[2] ?? 100;
+    bubble.style.borderColor = `hsl(${color},${sat}%,65%)`; bubble.style.boxShadow = `0 0 14px hsl(${color},${sat}%,50%)`;
+    return obey('Xo‘p! Yangi rangim qalay?', 'xursand');
+  }
+  if (/\b(jim|gapirma|ovozingni ochir)/.test(t)){ obey('Xo‘p, jim turaman.', 'oddiy'); quiet = true; return; }
+  if (/^(gapir|gaplashaver)/.test(t)){ quiet = false; return obey('Xo‘p! Endi o‘zim ham gapiraman.', 'xursand'); }
+  if (/uxla/.test(t)){ asleep = true; return obey('Xo‘p, uxlayman… xr-r.', 'uyqu'); }
+  if (asleep){ asleep = false; mood('hayron'); if (/uygon|tur/.test(t)) return speak('Uyg‘ondim! Buyuring.'); }
+  if (/\b(kul|kulgin)\b/.test(t)) return obey('Ha-ha-ha!', 'xursand');
+  if (/hayron bol/.test(t)) return obey('Voy! Rostdanmi?', 'hayron');
+  if (/xafa bol|yigla/.test(t)) return obey('Xo‘p… ho‘-ho‘.', 'xafa');
+  if (/jahling chiqsin|asabiylash/.test(t)) return obey('Grr! Jahlim chiqdi!', 'jahl');
+  if (/erkalan/.test(t)) return obey('Voy, meni silab qo‘ying.', 'erka');
+  const spots = [[/chapga/, 60, null], [/ongga/, W-60, null], [/tepaga|yuqoriga/, null, 150], [/pastga/, null, H-140], [/markazga|ortaga|oldimga|\bkel\b|bu yoqqa/, W/2, H/2]];
+  const go = spots.find(a => a[0].test(t));
+  if (go){ Object.assign(pet, {tx: go[1] ?? pet.x, ty: go[2] ?? pet.y, next: performance.now() + 8000}); return obey('Xo‘p bo‘ladi!', 'xursand'); }
+  if (/toxta|qimirlama/.test(t) && !chess){ Object.assign(pet, {tx: pet.x, ty: pet.y, next: Infinity}); return obey('Qimirlamayman.'); }
+  if (/yuraver|aylan|harakatlan/.test(t)){ pet.next = 0; return obey('Xo‘p, sayr qilaman!', 'xursand'); }
+  if (/sha[xh] ?m[ao]t|shoh ?mot|chess/.test(t)){
+    if (/chiq|yop|bas|toxta/.test(t)){ if (chess) stopChess(); return speak('Xo‘p, shaxmatdan chiqdim.'); }
+    if (chess) return speak('Shaxmatdamiz-ku! Yuring.');
+    if (!window.ready) return speak('Bir oz kuting, hali uyg‘onyapman.');
+    speak('Qildim, kirdik! Sizga qarshi o‘zim o‘ynayman. Donani barmoq bilan ushlang yoki e2 e4 deng.');
+    return $('chess').onclick();
+  }
+  const sq = t.replace(/\s+/g, ' ').match(/([a-h]) ?([1-8]).*?([a-h]) ?([1-8])/);
+  if (chess && sq){
+    if (chess.game.turn() !== chess.me) return speak('Xo‘p, avval o‘z yurishimni qilib olay.');
+    try { sync(chess.game.move({from: sq[1]+sq[2], to: sq[3]+sq[4], promotion: 'q'})); turn(); }
+    catch (e) { speak('Shaxmat qoidasi bu yurishga yo‘l bermaydi. Boshqasini ayting.'); }
+    return;
+  }
+  const eat = /\bye(b|$| )|yeb|yegin|yer qi/.test(t), del = /ochir|yoqot|olib tashla/.test(t);
+  if (eat || del){
+    if (/hamma|barcha/.test(t)){ $('clear').onclick(); return speak(eat ? 'Ham-ham! Hammasini yedim, qornim to‘ydi.' : 'Hammasini o‘chirdim.'); }
+    const m = !kind && shapes.includes(selected) ? selected : find(kind);
+    if (!m || chess) { if (!chess) return speak('Ekranda bunaqa narsa yo‘q. Yasab beraymi?');
+      stopChess(); const x = find(kind); if (x) remove(x); return speak('Xo‘p, shaxmatni yopdim' + (x ? ' va o‘chirdim.' : '.')); }
+    if (eat){ pet.eat = m; return speak('Mmm, mazali ko‘rinyapti!'); }
+    remove(m); return speak('Qildim, o‘chirdim.');
+  }
+  if (/yasa|chiz|qil/.test(t) && kind && kind !== 'Chiziq'){
+    if (chess) stopChess();
+    return speak(build(kind) ? 'Mana, ' + kind + ' tayyor. Chiroyli chiqdimi?' : 'Ekran kichik ekan, chiqmadi.');
+  }
+  if (/yasab|yasa/.test(t)) return speak('Shar, kub, piramida, yulduz yoki yurak yasay olaman. Qaysi biri?');
+  if (/ahmoq|tentak|jinni|yomon/.test(t)){ mood('jahl'); return speak(pick(['Nima dedingiz?! Jahlim chiqyapti!', 'Hmm! Endi sizdan xafaman.'])); }
+  if (/kechir|yaxshi korama|zor|rahmat|erkala|shirin|asal/.test(t)){ mood('erka'); return speak(pick(['Voy, erib ketdim! Yana ayting.', 'Men ham sizni yaxshi ko‘raman-da!'])); }
+  if (/hazil|kuldir|latifa/.test(t)) return speak(pick(['Men dietadaman: faqat gologramma shar yeyman.', 'Shaxmatda ot nega indamaydi? Chunki yurishini o‘ylayapti.', 'Sizni quchoqlardim, lekin qo‘lim hali yuklanmagan.']));
+  if (/salom|assalom/.test(t)) return speak('Salom! Sizni kutib zerikib qoldim.');
+  if (/isming|ismingiz|kimsan/.test(t)) return speak('Ismim Ji son.');
+  if (/qalaysan|qalaysiz|yaxshimi/.test(t)) return speak('Zo‘rman! Piksellarim yaltirab turibdi. O‘zingiz-chi?');
+  if (/oylayapsan|fikr/.test(t)) return speak(thought());
+  if (MIYA_URL) try {
+    const res = await fetch(MIYA_URL, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({savol: raw, tarix: history})});
+    const {javob} = await res.json();
+    if (!javob) throw 0;
+    history.push({role: 'user', content: raw}, {role: 'assistant', content: javob}); history.splice(0, history.length - 8);
+    return speak(javob);
+  } catch (e) { return speak('Miyamga ulana olmadim. Server manzilini tekshiring.'); }
+  speak(pick(['Buni hali tushunmadim. Boshqacha aytib ko‘ring.', 'Hmm, bunga miyam yetmadi. Hazil, o‘yin yoki shakl so‘rang.']));
+}
+const thought = () => Math.random() < .5 && !chess ? pick(['Bugun kayfiyatingiz qanday?', 'Menga buyruq bering, darrov bajaraman.', 'Hazil aytib beraymi desangiz, ayting.', 'Qoshlarim chiroylimi?', 'Kub yasab beraymi?']) : chess ? 'O‘ylayapman: otingizga ko‘zim tushib turibdi.' : shapes.length ? pick(['Anavi shaklni yesam bo‘ladimi?', 'Shakllaringiz menga yoqyapti.']) : pick(['Zerikdim… biror narsa chizing.', 'Shaxmat o‘ynasak-chi?', 'Meni faqat ekranda ko‘rasiz, lekin men sizni eshitaman.']);
+
+addEventListener('pointerdown', e => {
+  if (!awake){
+    awake = true;
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (SR){
+      rec = new SR(); rec.lang = 'uz-UZ';
+      rec.onresult = ev => { if (!pet.talk) hear(ev.results[ev.results.length-1][0].transcript); };
+      rec.onend = () => { listening = false; setTimeout(listen, 300); };
+      rec.onerror = ev => { if (ev.error === 'not-allowed'){ rec = null; say('Mikrofonga ruxsat bermadingiz. AI’ga bosib yozing.'); } };
+      listen();
+    }
+    heard = performance.now() + 5000; return speak('Eshityapman.');
+  }
+  if (Math.hypot(e.clientX - pet.x, e.clientY - pet.y) < 38){
+    if (rec){ mood('erka'); heard = performance.now() + 3000; speak('Hihi, qitig‘im keladi!'); }
+    else { const t = prompt('Nima deysiz?'); if (t) hear(t); }
+  }
+});
+let moves = 0, last = 0, had = 0, saw = false, greet = 0;
+(function live(now){
+  requestAnimationFrame(live);
+  if (now - last < 50) return; last = now;
+  if (pc.width !== W || pc.height !== H){ pc.width = W; pc.height = H; }
+  if (now > pet.until) pet.mood = 'oddiy';
+  if (now > pet.next && !asleep) Object.assign(pet, {tx: 50 + Math.random()*(W-100), ty: 130 + Math.random()*(chess ? 0 : H-260), next: now + 2500 + Math.random()*2500});
+  if (pet.eat){
+    const m = pet.eat, at = screen(m.position);
+    pet.tx = at.x; pet.ty = at.y;
+    if (Math.hypot(pet.x-at.x, pet.y-at.y) < 40){ m.userData.s *= .85; if (m.userData.s < .15){ remove(m); pet.eat = null; speak('Yedim! Yana bormi?'); } }
+    if (pet.eat && !shapes.includes(m)) pet.eat = null;
+  }
+  const n = chess ? chess.game.history().length : 0;
+  if (n > moves && !chess.game.isGameOver()){
+    const mv = chess.game.history({verbose: true})[n-1];
+    if (mv.captured) speak(mv.color === chess.me ? 'Hey! Donamni yedingiz!' : 'Ha-ha, donangiz meniki!');
+    else if (mv.color !== chess.me) speak(pick(['Mana yurishim.', 'Qani, endi nima qilasiz?']));
+  }
+  moves = n;
+  if (awake && now > pet.think && now > pet.hush){ if (!quiet && !asleep && !pet.talk){ mood(pick(['xursand', 'hayron', 'oddiy'])); speak(thought()); } pet.think = now + 12000 + Math.random()*8000; }
+  const count = shapes.length, here = hands.some(h => h.seen);
+  if (awake && !quiet && !asleep && !pet.talk && now > pet.hush){
+    if (count > had){ mood('hayron'); speak('Voy, zo‘r shakl chiqdi!'); }
+    else if (here && !saw && now > greet){ mood('xursand'); speak('Qo‘lingizni ko‘ryapman!'); greet = now + 40000; }
+  }
+  had = count; saw = here;
+  if (now > pet.hush && !pet.talk) bubble.style.display = 'none';
+  pet.x += (pet.tx - pet.x)*.12; pet.y += (pet.ty - pet.y)*.12;
+  const x = pet.x, y = pet.y + Math.sin(now/300)*6, c = 6;
+  px.clearRect(0, 0, W, H);
+  const hue = color + (pet.mood === 'jahl' ? 45 : pet.mood === 'erka' ? -15 : 0);
+  px.save(); px.translate(x, y); px.scale(.6, .6); px.translate(-x, -y);
+  for (let i = -7; i <= 7; i++) for (let j = -7; j <= 7; j++){
+    const edge = 6 + Math.sin(Math.atan2(j, i)*5 + now/(pet.mood === 'jahl' ? 80 : 250)) + Math.random()*.6;
+    const d = Math.hypot(i, j); if (d > edge) continue;
+    px.fillStyle = `hsla(${hue},${sat}%,${d > edge-1.5 ? 72 : 48}%,${.45 + .25*Math.sin(j + now/120)})`;
+    px.fillRect(x + i*c, y + j*c, c-1, c-1);
+  }
+  const m = asleep ? 'uyqu' : pet.mood;
+  const box = (dx, dy, w, h, color = '#fff') => { px.fillStyle = color; px.fillRect(x+dx, y+dy, w, h); };
+  // ko‘z qorachig‘i qo‘lingizni kuzatadi
+  const seen = hands.find(h => h.seen)?.p;
+  const lx = seen ? Math.max(-3, Math.min(3, (seen.x-x)/50)) : Math.sin(now/900)*3;
+  const ly = seen ? Math.max(-3, Math.min(3, (seen.y-y)/50)) : Math.cos(now/1300)*2;
+  const blink = now % 3500 < 130;
+  for (const side of [-1, 1]){
+    const ex = side*14 - 6;
+    if (m === 'uyqu' || blink) box(ex, -6, 12, 3);
+    else if (m === 'xursand' || m === 'erka'){ box(ex, -7, 4, 5); box(ex+4, -11, 4, 4); box(ex+8, -7, 4, 5); }
+    else {
+      const big = m === 'hayron' ? 3 : 0;
+      box(ex-big/2, -13-big, 12+big, 13+big*2);
+      box(ex+3+lx, -10+ly, 6, 7, '#022a55');
+    }
+    const lift = m === 'hayron' ? -7 : Math.sin(now/1100) > .9 ? -3 : 0;
+    const tilt = m === 'jahl' ? 4 : m === 'xafa' ? -4 : 0;
+    for (let k = 0; k < 3; k++) box(ex+k*4, -20 + lift + tilt*(side < 0 ? k-1 : 1-k), 4, 3);
+  }
+  if (m === 'erka' || m === 'xursand'){ box(-30, 4, 9, 5, '#ff7ad9'); box(21, 4, 9, 5, '#ff7ad9'); }
+  if (pet.talk) box(-8, 12, 16, 4 + Math.abs(Math.sin(now/90))*11);
+  else if (m === 'hayron') box(-6, 11, 12, 13);
+  else if (m === 'jahl' || m === 'xafa'){ box(-9, 14, 18, 4); box(-13, 18, 4, 4); box(9, 18, 4, 4); }
+  else if (m === 'uyqu') box(-4, 14, 8, 4 + Math.sin(now/600)*3);
+  else { box(-9, 16, 18, 4); box(-13, 12, 4, 4); box(9, 12, 4, 4); }
+  px.font = '18px system-ui';
+  if (m === 'uyqu') px.fillText('z z', x+38, y-30 - (now/100 % 12));
+  if (m === 'erka'){ px.fillStyle = '#ff7ad9'; px.fillText('♥', x+36, y-24 - (now/60 % 20)); }
+  px.restore();
+  bubble.style.left = Math.min(W-120, Math.max(120, x)) + 'px';
+  bubble.style.top = Math.max(100, y - 36) + 'px';
+})(0);
+
+
+async function start(){
+  try {
+    await camera;
+    const [{HandLandmarker, FilesetResolver}, from] = await visionP;
+    const buffer = await modelP;
+    say('Ishga tushirilmoqda…');
+    const files = await FilesetResolver.forVisionTasks(from.replace('vision_bundle.mjs', 'wasm'));
+    const make = (delegate, numHands) => HandLandmarker.createFromOptions(files, {
+      baseOptions: {modelAssetBuffer: buffer.slice(), delegate},
+      runningMode: 'VIDEO', numHands
+    });
+    let mode = 'GPU';
+    const one = await make('GPU', 1).catch(() => { mode = 'CPU'; return make('CPU', 1); });
+    const two = await make(mode, 2);
+    const meter = document.body.appendChild(document.createElement('div'));
+    meter.style.cssText = 'position:fixed;top:40px;right:10px;font-size:12px;text-shadow:0 1px 3px #000';
+    let frames = 0, since = performance.now();
+    window.ready = true;
+    $('info').textContent = 'Bosh va ko‘rsatkich barmoqni birlashtirib chizing, qo‘yib yuboring';
+    let lastTime = -1;
+    (function loop(){
+      if (video.currentTime !== lastTime){
+        lastTime = video.currentTime;
+        const model = hands.some(h => h.mode === 'grab') ? two : one;
+        const found = [...model.detectForVideo(video, performance.now()).landmarks];
+        frames++;
+        if (performance.now() - since > 1000){ meter.textContent = frames + ' kadr/s · ' + mode; frames = 0; since = performance.now(); }
+        // har bir qo‘lni oldingi joyiga qarab moslash
+        const used = new Set();
+        const rest = found.filter(lm => {
+          const at = {x: (1-lm[0].x)*W, y: lm[0].y*H};
+          const free = hands.map((h, i) => i).filter(i => !used.has(i) && hands[i].seen);
+          free.sort((a, b) => dist(hands[a].raw, at) - dist(hands[b].raw, at));
+          if (!free.length || dist(hands[free[0]].raw, at) > W*.3) return true;
+          const i = free[0]; used.add(i); hands[i].raw = at; update(hands[i], lm, hands[1-i]);
+          return false;
+        });
+        rest.forEach(lm => {
+          const i = [0,1].find(i => !used.has(i));
+          if (i === undefined) return;
+          if (hands[i].seen) release(hands[i]);
+          used.add(i); hands[i].seen = false; hands[i].raw = {x: (1-lm[0].x)*W, y: lm[0].y*H};
+          update(hands[i], lm, hands[1-i]);
+        });
+        hands.forEach((h, i) => { if (!used.has(i) && h.seen){ release(h); h.seen = false; h.pinch = false; } });
+      }
+      draw();
+      time.value = performance.now()/1000;
+      shapes.forEach(m => m.scale.setScalar(m.scale.x + (m.userData.s - m.scale.x)*.25));
+      chessFrame();
+      renderer.render(scene, cam);
+      requestAnimationFrame(loop);
+    })();
+  } catch (e) {
+    if (!window.failed) $('info').textContent = 'Ishga tushmadi: ' + e.message + '. Kameraga ruxsat bering va internetni tekshiring.';
+  }
+}
+start();
+</script>
+</body>
+</html>
